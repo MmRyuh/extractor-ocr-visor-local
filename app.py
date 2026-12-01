@@ -1,5 +1,6 @@
 import io
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -18,8 +19,10 @@ from tkinterdnd2 import DND_FILES, TkinterDnD
 
 if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).resolve().parent
+    RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
 else:
     BASE_DIR = Path(__file__).resolve().parent
+    RESOURCE_DIR = BASE_DIR
 
 INBOX_DIR = BASE_DIR / "inbox"
 INBOX_DIR.mkdir(parents=True, exist_ok=True)
@@ -30,6 +33,7 @@ TILE_HEIGHT = 1100
 TILE_OVERLAP = 160
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 _PROCESS_LOCK = threading.Lock()
+_OLLAMA_PROC: subprocess.Popen | None = None
 
 EXTRACT_PROMPT = (
     "Eres un extractor técnico de alta precisión. Analiza esta imagen y extrae "
@@ -45,52 +49,111 @@ EXTRACT_PROMPT = (
 )
 
 
+def _is_ollama_listening() -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", 11434), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def _find_ollama_exe() -> str:
+    found = shutil.which("ollama")
+    if found:
+        return found
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    candidate = Path(local_app) / "Programs" / "Ollama" / "ollama.exe"
+    if candidate.exists():
+        return str(candidate)
+    raise RuntimeError(
+        "No se encontró Ollama. Instálalo desde https://ollama.com/ y ejecuta: ollama pull qwen2.5vl:7b"
+    )
+
+
 def _ensure_system_paths() -> None:
-    """Agrega rutas comunes de Tesseract y Ghostscript en Windows al PATH si faltan."""
+    """Agrega rutas comunes de Tesseract, Ghostscript y Ollama en Windows al PATH."""
+    local_app = os.environ.get("LOCALAPPDATA", "")
     extra_dirs = [
         r"C:\Program Files\Tesseract-OCR",
+        r"C:\Program Files (x86)\Tesseract-OCR",
+        str(Path(local_app) / "Programs" / "Tesseract-OCR") if local_app else "",
         r"C:\Program Files\gs",
+        r"C:\Program Files (x86)\gs",
     ]
     current_path = os.environ.get("PATH", "")
     additions = []
     for d in extra_dirs:
-        if os.path.isdir(d) and d not in current_path:
-            if d.endswith("gs"):
-                for sub in Path(d).glob("gs*/bin"):
-                    if str(sub) not in current_path:
-                        additions.append(str(sub))
-            else:
-                additions.append(d)
+        if not d or not os.path.isdir(d):
+            continue
+        if d.endswith("gs"):
+            for sub in Path(d).glob("gs*/bin"):
+                if str(sub) not in current_path:
+                    additions.append(str(sub))
+        elif d not in current_path:
+            additions.append(d)
     if additions:
         os.environ["PATH"] = os.pathsep.join(additions) + os.pathsep + current_path
 
 
 def _ensure_ollama_running() -> None:
     """Inicia 'ollama serve' en segundo plano si no está escuchando en el puerto 11434."""
-    try:
-        with socket.create_connection(("127.0.0.1", 11434), timeout=1):
-            return
-    except OSError:
-        pass
+    global _OLLAMA_PROC
+    if _is_ollama_listening():
+        return
 
+    ollama_exe = _find_ollama_exe()
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    subprocess.Popen(
-        ["ollama", "serve"],
+    _OLLAMA_PROC = subprocess.Popen(
+        [ollama_exe, "serve"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         creationflags=creation_flags,
     )
     for _ in range(20):
         time.sleep(0.5)
-        try:
-            with socket.create_connection(("127.0.0.1", 11434), timeout=1):
-                return
-        except OSError:
-            continue
+        if _is_ollama_listening():
+            return
     raise RuntimeError("No se pudo iniciar Ollama en el puerto 11434.")
 
 
-def process_pdf_to_md(pdf_path: Path) -> Path:
+def _ensure_model_available() -> None:
+    """Verifica que el modelo de visión esté descargado en Ollama."""
+    try:
+        models_resp = ollama.list()
+        names = [
+            getattr(m, "model", None) or m.get("model", "")
+            for m in getattr(models_resp, "models", models_resp.get("models", []))
+        ]
+        if any(VISION_MODEL in n for n in names):
+            return
+    except Exception:
+        return
+    raise RuntimeError(
+        f"Falta el modelo '{VISION_MODEL}'. Ejecuta en terminal: ollama pull {VISION_MODEL}"
+    )
+
+
+def unload_vram() -> None:
+    """Descarga el modelo de la VRAM inmediatamente y cierra ollama serve si lo iniciamos."""
+    global _OLLAMA_PROC
+    if _is_ollama_listening():
+        try:
+            ollama.generate(model=VISION_MODEL, prompt="", keep_alive=0)
+        except Exception:
+            pass
+    if _OLLAMA_PROC is not None and _OLLAMA_PROC.poll() is None:
+        try:
+            _OLLAMA_PROC.terminate()
+            _OLLAMA_PROC.wait(timeout=3)
+        except Exception:
+            try:
+                _OLLAMA_PROC.kill()
+            except Exception:
+                pass
+        _OLLAMA_PROC = None
+
+
+def process_pdf_to_md(pdf_path: Path, progress_cb=None) -> Path:
     """Aplica OCR local si hace falta y convierte el PDF a Markdown en inbox/."""
     _ensure_system_paths()
     out_md = INBOX_DIR / f"{pdf_path.stem}.md"
@@ -108,7 +171,11 @@ def process_pdf_to_md(pdf_path: Path) -> Path:
             )
             if ocr_pdf.exists():
                 target_pdf = ocr_pdf
-        except Exception:
+        except Exception as exc:
+            if progress_cb:
+                progress_cb(
+                    f"  ⚠ OCR omitido ({exc}). Extrayendo texto directo con MarkItDown..."
+                )
             target_pdf = pdf_path
 
         md = MarkItDown()
@@ -152,6 +219,7 @@ def _prepare_tiles(img_path: Path) -> list[bytes]:
 def process_image_to_md(img_path: Path, progress_cb=None) -> Path:
     """Analiza la imagen en 1 o varias pasadas (loop por franjas) y guarda .md en inbox/."""
     _ensure_ollama_running()
+    _ensure_model_available()
     out_md = INBOX_DIR / f"{img_path.stem}_vision.md"
     tiles = _prepare_tiles(img_path)
 
@@ -207,13 +275,15 @@ class App(TkinterDnD.Tk):
         self.title("Extractor OCR & Visor Local")
         self.geometry("560x410")
         self.resizable(False, False)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        icon_path = BASE_DIR / "icon.ico"
-        if icon_path.exists():
-            try:
-                self.iconbitmap(str(icon_path))
-            except Exception:
-                pass
+        for candidate in (RESOURCE_DIR / "icon.ico", BASE_DIR / "icon.ico"):
+            if candidate.exists():
+                try:
+                    self.iconbitmap(str(candidate))
+                    break
+                except Exception:
+                    pass
 
         tk.Label(
             self,
@@ -255,6 +325,14 @@ class App(TkinterDnD.Tk):
         self.log.pack(padx=14, pady=(4, 12))
         self.append_log("Listo. Arrastra un PDF o una imagen a la zona superior.")
 
+    def on_close(self) -> None:
+        self.withdraw()
+        threading.Thread(target=self._cleanup_and_exit, daemon=True).start()
+
+    def _cleanup_and_exit(self) -> None:
+        unload_vram()
+        self.after(0, self.destroy)
+
     def append_log(self, msg: str) -> None:
         self.log.configure(state="normal")
         self.log.insert(tk.END, msg + "\n")
@@ -285,7 +363,8 @@ class App(TkinterDnD.Tk):
                     if ext == ".pdf":
                         self.after(0, lambda p=file_path: self.append_log(f"[PDF] Procesando: {p.name}..."))
                         try:
-                            out = process_pdf_to_md(file_path)
+                            cb = lambda m: self.after(0, lambda msg=m: self.append_log(msg))
+                            out = process_pdf_to_md(file_path, progress_cb=cb)
                             self.after(0, lambda o=out: self.append_log(f"✔ Guardado en: {o.name}"))
                         except Exception as exc:
                             self.after(0, lambda e=exc: self.append_log(f"✖ Error: {e}"))
