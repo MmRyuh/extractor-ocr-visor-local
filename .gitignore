@@ -6,7 +6,6 @@ __pycache__/
 # Compilación PyInstaller
 build/
 dist/
-*.exe
 *.spec
 
 # Documentos procesados por el usuario (privacidad)
