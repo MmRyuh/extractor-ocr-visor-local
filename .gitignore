@@ -1,0 +1,14 @@
+# Entorno virtual y caché Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# Compilación PyInstaller
+build/
+dist/
+*.exe
+*.spec
+
+# Documentos procesados por el usuario (privacidad)
+inbox/*
+!inbox/.gitkeep
