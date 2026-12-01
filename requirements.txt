@@ -1,0 +1,6 @@
+markitdown[pdf]
+ocrmypdf
+ollama
+pillow
+tkinterdnd2
+pyinstaller
